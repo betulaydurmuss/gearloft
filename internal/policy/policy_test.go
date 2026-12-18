@@ -1,6 +1,7 @@
 package policy
 
 import (
+	"errors"
 	"net/netip"
 	"strings"
 	"testing"
@@ -132,6 +133,44 @@ func TestDevicesAndSpans(t *testing.T) {
 	s := Span{10, 20}
 	if !s.Has(10) || s.Has(21) || !s.Overlaps(5, 6) || s.Overlaps(5, 5) || !s.Overlaps(20, 0) {
 		t.Fatal("span")
+	}
+}
+
+type failReader struct{}
+
+func (failReader) Read([]byte) (int, error) { return 0, errors.New("disk on fire") }
+
+func TestLoadErrors(t *testing.T) {
+	for _, c := range []struct{ text, want string }{
+		{"network", "x:1: network: needs at least one"},
+		{"network 300.1.1.1", "not an address"},
+		{"master 192.0.2.0/33", "not a prefix"},
+		{"master", "master: needs"},
+		{"writer * coils 0", "writer: want DEVICE"},
+		{"writer x coils 0 192.0.2.5", "writer: device"},
+		{"writer * inputs 0 192.0.2.5", "table \"inputs\""},
+		{"writer * coils 9-1 192.0.2.5", "span"},
+		{"writer * coils 1 nope", "writer: \"nope\""},
+		{"range * 1 2", "range: want"},
+		{"range x 1 2 3", "range: device"},
+		{"range * x 2 3", "range: address"},
+		{"range * 1 9 3", "range: bounds"},
+		{"diagnostics maybe", "diagnostics: want"},
+		{"modbus-ports", "modbus-ports: needs"},
+		{"modbus-ports 0", "not a port"},
+		{"max-rate", "max-rate: want"},
+		{"max-rate fast", "max-rate: \"fast\""},
+		{"\n\nmaster 1", "x:3:"},
+		{"frobnicate", "unknown statement"},
+		{strings.Repeat("#", 70<<10), "line longer"},
+	} {
+		_, err := Load(strings.NewReader(c.text), "x")
+		if err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%q: %v, want %q", c.text[:min(len(c.text), 30)], err, c.want)
+		}
+	}
+	if _, err := Load(failReader{}, "x"); err == nil || !strings.Contains(err.Error(), "disk on fire") {
+		t.Fatal(err)
 	}
 }
 
