@@ -1,6 +1,7 @@
 package modbus
 
 import (
+	"errors"
 	"slices"
 	"testing"
 )
@@ -131,5 +132,57 @@ func TestStream(t *testing.T) {
 	odd := Marshal(Message{TID: 1, Unit: 1, Func: 99}, true)
 	if Looks(odd) {
 		t.Fatal("unknown function looks like Modbus")
+	}
+}
+
+func TestMalformed(t *testing.T) {
+	ok := Marshal(Message{TID: 1, Unit: 1, Func: ReadHolding, Addr: 0, Qty: 2}, true)
+	cases := map[string]struct {
+		b       []byte
+		request bool
+		want    error
+	}{
+		"empty":          {nil, true, ErrShort},
+		"header only":    {ok[:6], true, ErrShort},
+		"cut":            {ok[:len(ok)-1], true, ErrShort},
+		"protocol":       {[]byte{0, 1, 0, 1, 0, 6, 1, 3, 0, 0, 0, 1}, true, ErrMalformed},
+		"length small":   {[]byte{0, 1, 0, 0, 0, 1, 1}, true, ErrMalformed},
+		"length large":   {[]byte{0, 1, 0, 0, 1, 0, 1, 3}, true, ErrMalformed},
+		"zero quantity":  {Marshal(Message{TID: 1, Unit: 1, Func: ReadHolding, Addr: 0, Qty: 0}, true), true, ErrMalformed},
+		"coil value":     {[]byte{0, 1, 0, 0, 0, 6, 1, 5, 0, 1, 0x12, 0x34}, true, ErrMalformed},
+		"coil count":     {[]byte{0, 1, 0, 0, 0, 8, 1, 15, 0, 0, 0, 9, 1, 0xff}, true, ErrMalformed},
+		"register count": {[]byte{0, 1, 0, 0, 0, 9, 1, 16, 0, 0, 0, 2, 2, 0, 1}, true, ErrMalformed},
+		"rw count":       {[]byte{0, 1, 0, 0, 0, 12, 1, 23, 0, 0, 0, 1, 0, 0, 0, 1, 4, 0, 1}, true, ErrMalformed},
+		"odd bytes":      {[]byte{0, 1, 0, 0, 0, 4, 1, 3, 1, 0}, false, ErrMalformed},
+		"short body":     {[]byte{0, 1, 0, 0, 0, 3, 1, 3, 0}, true, ErrMalformed},
+		"exception req":  {[]byte{0, 1, 0, 0, 0, 3, 1, 0x83, 2}, true, ErrMalformed},
+		"function zero":  {[]byte{0, 1, 0, 0, 0, 2, 1, 0}, true, ErrMalformed},
+		"device id cut":  {[]byte{0, 1, 0, 0, 0, 10, 1, 43, 14, 1, 0x81, 0, 0, 1, 0, 5}, false, ErrMalformed},
+	}
+	for name, c := range cases {
+		if _, _, err := Parse(c.b, c.request); !errors.Is(err, c.want) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}
+
+func TestNames(t *testing.T) {
+	if FuncName(ReadHolding) != "read holding registers" || FuncName(99) != "function 99" {
+		t.Fatal(FuncName(99))
+	}
+	if ExceptionName(2) != "illegal data address" || ExceptionName(42) != "exception 42" {
+		t.Fatal(ExceptionName(42))
+	}
+	if DiagName(DiagListenOnly) != "force listen only mode" || DiagName(77) != "sub-function 77" {
+		t.Fatal(DiagName(77))
+	}
+	if ObjectName(0) != "vendor" || ObjectName(1) != "product code" || ObjectName(2) != "revision" || ObjectName(3) != "vendor URL" ||
+		ObjectName(4) != "product name" || ObjectName(5) != "model" || ObjectName(9) != "object 9" {
+		t.Fatal(ObjectName(9))
+	}
+	for f, want := range map[uint8]string{ReadCoils: Coils, WriteCoils: Coils, ReadDiscrete: Discrete, ReadHolding: Holding, MaskWriteRegister: Holding, ReadInput: Input, Diagnostics: ""} {
+		if Table(f) != want {
+			t.Errorf("Table(%d) = %q", f, Table(f))
+		}
 	}
 }
