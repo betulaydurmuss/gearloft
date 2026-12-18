@@ -7,9 +7,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/betulaydurmuss/gearloft/internal/demo"
 	"github.com/betulaydurmuss/gearloft/internal/modbus"
 	"github.com/betulaydurmuss/gearloft/internal/packet"
 	"github.com/betulaydurmuss/gearloft/internal/pcap"
+	"github.com/betulaydurmuss/gearloft/internal/policy"
 )
 
 var t0 = time.Date(2026, 11, 24, 9, 0, 0, 0, time.UTC)
@@ -334,6 +336,123 @@ func TestMalformed(t *testing.T) {
 	}
 	if s := l.b.Summary(); s.Malformed != 2 || s.Requests != 2 {
 		t.Fatalf("%+v", s)
+	}
+}
+
+func plantPolicy(t *testing.T) *policy.Policy {
+	t.Helper()
+	p, err := policy.Load(strings.NewReader(demo.Policy), "demo.policy")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func TestPolicyChecks(t *testing.T) {
+	l := newLab(t, Options{Policy: plantPolicy(t)})
+	op := l.open("192.0.2.31", plc)
+	op.ask(writeReg(1, 100, 2600), &modbus.Message{Addr: 100, Values: []uint16{2600}})
+	op.ask(modbus.Message{Unit: 1, Func: modbus.WriteRegisters, Addr: 100, Values: []uint16{1200, 1900}}, &modbus.Message{Addr: 100, Qty: 2})
+	sc := l.open("192.0.2.5", plc)
+	sc.ask(writeReg(1, 101, 1900), &modbus.Message{Exception: true, Code: 3})
+	sc.ask(modbus.Message{Unit: 1, Func: modbus.WriteCoil, Addr: 3, Bits: []bool{true}}, &modbus.Message{Addr: 3, Bits: []bool{true}})
+	fs := l.b.Findings()
+	got := codes(fs)
+	if !slices.Equal(got["unauthorized-write"], []string{"192.0.2.31"}) || !slices.Equal(got["setpoint-out-of-range"], []string{plc + "/1", plc + "/1"}) ||
+		!slices.Equal(got["unknown-master"], []string{"192.0.2.31"}) {
+		t.Fatalf("%v", got)
+	}
+	u := find(t, fs, "unauthorized-write")
+	if u.Count != 2 || !strings.Contains(u.Detail, "192.0.2.10/1 holding registers 100-199") || u.Devices[0] != plc+"/1" {
+		t.Fatalf("%+v", u)
+	}
+	r := find(t, fs, "setpoint-out-of-range")
+	if r.Count != 1 || !strings.Contains(r.Detail, "register 100 was written 2600") || !strings.Contains(r.Detail, "(pump 1 speed rpm)") {
+		t.Fatalf("%+v", r)
+	}
+	d, _ := l.b.Device(plc + "/1")
+	if d.Worst != Bad || len(d.Findings) != 3 || d.History[0].Flag != "" || !strings.HasPrefix(d.History[1].Flag, "outside") || d.History[2].Flag != "not allowed by the policy" {
+		t.Fatalf("%+v %+v", d.Findings, d.History)
+	}
+	flags := 0
+	for _, c := range d.Cells {
+		if c.Flag != "" {
+			flags++
+		}
+	}
+	if flags != 2 {
+		t.Fatalf("%+v", d.Cells)
+	}
+	ms := l.b.Masters()
+	if len(ms) != 2 || ms[0].Addr != "192.0.2.5" || !ms[0].Known || ms[1].Known || ms[1].Worst != Bad {
+		t.Fatalf("%+v", ms)
+	}
+	if cs := l.b.Connections(); cs[0].Worst != Bad || cs[1].Worst != Bad {
+		t.Fatalf("%+v", cs)
+	}
+	// A policy with networks and no masters names masters from outside.
+	p, _ := policy.Load(strings.NewReader("network 192.0.2.0/24\n"), "x")
+	l2 := newLab(t, Options{Policy: p})
+	l2.open("198.51.100.9", plc).ask(readHolding(1, 0, 1), regs(1))
+	l2.open("192.0.2.9", plc).ask(readHolding(1, 0, 1), regs(1))
+	if f := find(t, l2.b.Findings(), "unknown-master"); f.Subject != "198.51.100.9" || !strings.Contains(f.Detail, "outside the policy's networks") {
+		t.Fatalf("%+v", f)
+	}
+}
+
+func TestDiagnostics(t *testing.T) {
+	l := newLab(t, Options{})
+	c := l.open("192.0.2.41", plc)
+	c.ask(modbus.Message{Unit: 1, Func: modbus.Diagnostics, Sub: modbus.DiagListenOnly}, nil)
+	f := find(t, l.b.Findings(), "diagnostic-control")
+	if f.Subject != plc+"/1" || f.Hosts[0] != "192.0.2.41" || !strings.Contains(f.Detail, "force listen only mode") {
+		t.Fatalf("%+v", f)
+	}
+	cd, _ := l.Connection("c1")
+	if cd.Transactions[0].Note != "force listen only mode" || len(cd.Findings) != 1 {
+		t.Fatalf("%+v", cd)
+	}
+	p, _ := policy.Load(strings.NewReader("diagnostics allow\n"), "x")
+	l2 := newLab(t, Options{Policy: p})
+	l2.open("192.0.2.41", plc).ask(modbus.Message{Unit: 1, Func: modbus.Diagnostics, Sub: modbus.DiagRestart}, &modbus.Message{Sub: 1})
+	if len(codes(l2.b.Findings())["diagnostic-control"]) != 0 {
+		t.Fatal("allowed diagnostics raised")
+	}
+}
+
+func TestScans(t *testing.T) {
+	l := newLab(t, Options{})
+	s := l.open("203.0.113.66", plc)
+	for _, f := range []uint8{7, 11, 12} {
+		s.ask(modbus.Message{Unit: 1, Func: f}, &modbus.Message{Exception: true, Code: 1})
+	}
+	for u := uint8(1); u <= 8; u++ {
+		s.ask(readHolding(u, 0, 1), &modbus.Message{Exception: true, Code: 11})
+	}
+	for i := range uint16(10) {
+		s.ask(readHolding(1, 1000+i, 1), &modbus.Message{Exception: true, Code: 2})
+	}
+	s.ask(modbus.Message{Unit: 0, Func: modbus.WriteRegister, Addr: 1, Values: []uint16{0}}, nil)
+	s.ask(modbus.Message{Unit: 1, Func: modbus.Encapsulated, Sub: 14}, &modbus.Message{Sub: 14, Objects: map[uint8]string{0: "x"}})
+	fs := l.b.Findings()
+	got := codes(fs)
+	for _, code := range []string{"function-scan", "unit-scan", "address-sweep", "broadcast-write", "device-identification"} {
+		if !slices.Equal(got[code], []string{"203.0.113.66"}) {
+			t.Errorf("%s: %v", code, got[code])
+		}
+	}
+	if f := find(t, fs, "function-scan"); f.Detail != "was told 'illegal function' for 3 function codes: 7, 11, 12" {
+		t.Fatal(f.Detail)
+	}
+	if f := find(t, fs, "address-sweep"); f.Devices[0] != plc+"/1" {
+		t.Fatalf("%+v", f)
+	}
+	if s := l.b.Summary(); s.Unanswered != 0 {
+		t.Fatalf("broadcast counted as unanswered: %+v", s)
+	}
+	d := l.b.Learn()
+	if len(d.Skipped) != 1 || d.Skipped[0].What != "203.0.113.66" || len(d.Policy.Masters) != 0 {
+		t.Fatalf("%+v", d)
 	}
 }
 
