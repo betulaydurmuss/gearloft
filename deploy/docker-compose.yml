@@ -1,0 +1,19 @@
+# Serves the capture files in ./captures read-only, checked against
+# ./captures/site.policy. The container listens on all of its own
+# interfaces, but the panel is published on the host's loopback only.
+services:
+  gearloft:
+    build:
+      context: ..
+    image: gearloft:local
+    command: ["serve", "-addr", "0.0.0.0:8769", "-listen-any", "-max-upload", "0", "-policy", "/captures/site.policy", "/captures/*.pcap*"]
+    environment:
+      GEARLOFT_TOKEN: ${GEARLOFT_TOKEN:-change-me}
+    volumes:
+      - ./captures:/captures:ro
+    ports:
+      - "127.0.0.1:8769:8769"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
