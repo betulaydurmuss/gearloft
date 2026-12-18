@@ -414,3 +414,50 @@ func joinPrefixes(prs []netip.Prefix) string {
 	}
 	return strings.Join(s, " ")
 }
+
+// Format writes a policy back as text that Load reads, with a comment on
+// top when one is given.
+func Format(w io.Writer, p *Policy, comment string) error {
+	var b strings.Builder
+	for _, line := range strings.Split(comment, "\n") {
+		if comment != "" {
+			b.WriteString(strings.TrimRight("# "+line, " ") + "\n")
+		}
+	}
+	if comment != "" {
+		b.WriteString("\n")
+	}
+	if len(p.Networks) > 0 {
+		fmt.Fprintf(&b, "network %s\n\n", joinPrefixes(p.Networks))
+	}
+	if len(p.Masters) > 0 {
+		fmt.Fprintf(&b, "master %s\n\n", joinPrefixes(p.Masters))
+	}
+	for _, x := range p.Writers {
+		fmt.Fprintf(&b, "writer %s %s %s %s\n", x.Device, tableWord(x.Table), x.Span, joinPrefixes(x.Prefixes))
+	}
+	if len(p.Writers) > 0 {
+		b.WriteString("\n")
+	}
+	for _, r := range p.Ranges {
+		fmt.Fprintf(&b, "%s\n", strings.TrimSpace(fmt.Sprintf("range %s %d %d %d %s", r.Device, r.Addr, r.Min, r.Max, r.Label)))
+	}
+	if len(p.Ranges) > 0 {
+		b.WriteString("\n")
+	}
+	if p.Diagnostics != "" {
+		fmt.Fprintf(&b, "diagnostics %s\n", p.Diagnostics)
+	}
+	if len(p.Ports) > 0 {
+		ps := make([]string, len(p.Ports))
+		for i, n := range p.Ports {
+			ps[i] = strconv.Itoa(int(n))
+		}
+		fmt.Fprintf(&b, "modbus-ports %s\n", strings.Join(ps, " "))
+	}
+	if p.MaxRate > 0 {
+		fmt.Fprintf(&b, "max-rate %d\n", p.MaxRate)
+	}
+	_, err := io.WriteString(w, strings.TrimRight(b.String(), "\n")+"\n")
+	return err
+}

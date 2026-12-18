@@ -134,3 +134,27 @@ func TestDevicesAndSpans(t *testing.T) {
 		t.Fatal("span")
 	}
 }
+
+func TestFormatRoundTrip(t *testing.T) {
+	p, err := Load(strings.NewReader(example), "works.policy")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var b strings.Builder
+	if err := Format(&b, p, "Two lines\nof comment"); err != nil {
+		t.Fatal(err)
+	}
+	out := b.String()
+	if !strings.HasPrefix(out, "# Two lines\n# of comment\n\nnetwork 192.0.2.0/24\n") || !strings.Contains(out, "writer 192.0.2.10:502/1 holding 100-199 192.0.2.5/32 192.0.2.6/32\n") ||
+		!strings.Contains(out, "range 192.0.2.10/1 101 10 90\n") || !strings.HasSuffix(out, "max-rate 30\n") {
+		t.Fatal(out)
+	}
+	q, err := Load(strings.NewReader(out), "again")
+	if err != nil || len(q.Writers) != 3 || len(q.Ranges) != 2 || q.MaxRate != 30 || len(q.Ports) != 2 || q.Diagnostics != "deny" {
+		t.Fatalf("%v %+v", err, q)
+	}
+	b.Reset()
+	if err := Format(&b, &Policy{}, ""); err != nil || b.String() != "\n" {
+		t.Fatalf("%q", b.String())
+	}
+}
