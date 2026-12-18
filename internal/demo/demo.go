@@ -168,6 +168,7 @@ func Frames() []Frame {
 	g.scada()
 	g.historian()
 	g.engineering()
+	g.problems()
 	return g.frames()
 }
 
@@ -261,4 +262,89 @@ func (g *gen) engineering() {
 	e.writeRegs(201, 1, 200, 45)
 	e.read(202, 1, modbus.ReadHolding, 200, 1, []uint16{45})
 	e.close(205, true, packet.FIN)
+}
+
+func (g *gen) problems() {
+	// An office laptop runs the pumps from a spreadsheet.
+	l := g.open(150, laptop, pumps)
+	l.read(150.1, 1, modbus.ReadCoils, 0, 8, []uint16{1, 1, 1, 0, 1, 0, 0, 0})
+	l.writeCoil(151, 1, 0, false)
+	l.writeCoil(152, 1, 1, false)
+	l.writeCoil(170, 1, 0, true)
+	l.writeCoil(171, 1, 1, true)
+	l.close(175, true, packet.FIN)
+
+	// An operator panel sets pump 1 far past its limit.
+	op := g.open(330, panel, pumps)
+	op.writeRegs(331, 1, 100, 2600)
+	op.writeRegs(345, 1, 100, 1450)
+	op.close(350, true, packet.FIN)
+
+	// Something tells the filter PLC to go silent, then to restart.
+	d := g.open(420, tester, filters)
+	d.ask(420.1, modbus.Message{Unit: 1, Func: modbus.Diagnostics, Sub: modbus.DiagListenOnly}, nil)
+	d.ask(440, modbus.Message{Unit: 1, Func: modbus.Diagnostics, Sub: modbus.DiagRestart}, &modbus.Message{Sub: modbus.DiagRestart})
+
+	// A test script toggles the backwash valve and floods writes.
+	for i := 0; i < 8; i++ {
+		d.writeCoil(450+float64(i), 1, 7, i%2 == 0)
+	}
+	for i := 0; i < 30; i++ {
+		d.writeRegs(470+float64(i)/40, 1, 210, uint16(i)) //nolint:gosec // small
+	}
+	d.close(480, true, packet.FIN)
+
+	// A vendor tool asks every device who it is.
+	idents := map[netip.AddrPort]map[uint8]string{
+		pumps:   {0: "Example Controls", 1: "EC-410", 2: "v4.2.1"},
+		filters: {0: "Example Controls", 1: "EC-220", 2: "v3.0.8"},
+		gateway: {0: "Sample Gateways", 1: "SG-8", 2: "v1.9"},
+	}
+	for i, s := range []netip.AddrPort{pumps, filters, gateway} {
+		v := g.open(90+float64(i), vendor, s)
+		v.ask(90.1+float64(i), modbus.Message{Unit: 1, Func: modbus.Encapsulated, Sub: 14}, &modbus.Message{Sub: 14, Objects: idents[s]})
+		v.read(90.3+float64(i), 1, modbus.ReadHolding, 0, 10, []uint16{0, 0, 0, 0, 0, 0, 0, 0, 0, 0})
+		v.close(91+float64(i), true, packet.FIN)
+	}
+
+	// A scanner tries every function code on the pumps and walks the
+	// gateway's unit identifiers.
+	s := g.open(500, scanner, pumps)
+	for i, fc := range []uint8{7, 11, 12, 17, 20, 21, 24} {
+		s.ask(500.1+float64(i)/10, modbus.Message{Unit: 1, Func: fc}, exc(1))
+	}
+	s.close(502, false, packet.RST)
+	w := g.open(503, scanner, gateway)
+	for u := uint8(1); u <= 16; u++ {
+		if u <= 3 {
+			w.read(503+float64(u)/10, u, modbus.ReadHolding, 0, 1, []uint16{1})
+			continue
+		}
+		w.ask(503+float64(u)/10, modbus.Message{Unit: u, Func: modbus.ReadHolding, Addr: 0, Qty: 1}, exc(11))
+	}
+	w.close(506, true, packet.FIN)
+
+	// The laptop probes for registers that do not exist.
+	pr := g.open(520, laptop, filters)
+	for i := 0; i < 14; i++ {
+		pr.ask(520+float64(i)/10, modbus.Message{Unit: 1, Func: modbus.ReadHolding, Addr: uint16(1000 + i*100), Qty: 10}, exc(2)) //nolint:gosec // small
+	}
+	pr.close(522, true, packet.FIN)
+
+	// Someone writes to every unit behind the gateway at once.
+	b := g.open(540, laptop, gateway)
+	b.ask(540.1, modbus.Message{Unit: 0, Func: modbus.WriteRegister, Addr: 10, Values: []uint16{0}}, nil)
+	b.close(541, true, packet.FIN)
+
+	// A forgotten gateway serves Modbus on port 5020.
+	o := g.open(30, scada, oldGate)
+	for at := 31.0; at < 600; at += 60 {
+		o.read(at, 1, modbus.ReadInput, 0, 2, []uint16{g.level(30, 5), 1})
+	}
+
+	// Garbage on port 502.
+	j := g.open(560, junk, pumps)
+	j.send(560.01, true, []byte{0, 1, 0, 0, 0, 6, 1, 3, 0, 0, 0, 1})
+	j.send(560.02, true, []byte{0, 2, 0, 9, 0, 6, 1, 3, 0, 0, 0, 1})
+	j.close(560.05, false, packet.RST)
 }
