@@ -456,6 +456,176 @@ func TestScans(t *testing.T) {
 	}
 }
 
+func TestRatesAndToggles(t *testing.T) {
+	l := newLab(t, Options{Policy: plantPolicy(t)})
+	c := l.open("192.0.2.5", plc)
+	for i := range 25 {
+		c.ask(modbus.Message{Unit: 1, Func: modbus.WriteCoil, Addr: 4, Bits: []bool{i%2 == 0}}, &modbus.Message{Addr: 4, Bits: []bool{i%2 == 0}})
+	}
+	c.wait(30*time.Second).ask(readHolding(1, 0, 1), nil)
+	for range 20 {
+		c.ask(readHolding(2, 0, 1), &modbus.Message{Exception: true, Code: 6})
+	}
+	for range 3 {
+		c.ask(readHolding(3, 0, 1), nil)
+	}
+	c.wait(10*time.Second).ask(readHolding(3, 0, 1), regs(1))
+	fs := l.b.Findings()
+	got := codes(fs)
+	if !slices.Equal(got["write-flood"], []string{"192.0.2.5"}) || !slices.Equal(got["rapid-toggle"], []string{plc + "/1"}) ||
+		!slices.Equal(got["exception-rate"], []string{plc + "/2"}) || !slices.Equal(got["no-response"], []string{plc + "/3"}) {
+		t.Fatalf("%v", got)
+	}
+	if f := find(t, fs, "write-flood"); f.Count != 1 || !strings.Contains(f.Detail, "wrote 25 times in one second, over the limit of 20") {
+		t.Fatalf("%+v", f)
+	}
+	if f := find(t, fs, "rapid-toggle"); !strings.Contains(f.Detail, "coil 4 changed 24 times") {
+		t.Fatalf("%+v", f)
+	}
+	d, _ := l.b.Device(plc + "/1")
+	if d.Unanswered != 1 || len(d.Cells) != 2 || d.Cells[0].Changes != 24 {
+		t.Fatalf("%+v", d.Device)
+	}
+	m, _ := l.b.Master(netip.MustParseAddr("192.0.2.5"))
+	if m.Peak != 25 || m.Worst != Warn || len(m.Findings) != 2 {
+		t.Fatalf("%+v", m)
+	}
+	dr := l.b.Learn()
+	if dr.Policy.MaxRate != 50 || len(dr.Policy.Masters) != 1 || len(dr.Policy.Writers) != 1 || dr.Policy.Writers[0].Span.String() != "4" {
+		t.Fatalf("%+v", dr.Policy)
+	}
+}
+
+func TestOddPortAndNetworks(t *testing.T) {
+	l := newLab(t, Options{})
+	l.open("192.0.2.5", "192.0.2.13:5020").ask(readHolding(1, 0, 1), regs(1))
+	l.open("192.0.2.6", "192.0.2.13:5020").ask(readHolding(1, 0, 1), regs(1))
+	l.open("198.51.100.5", plc).ask(readHolding(1, 0, 1), regs(1))
+	l.open("10.1.2.3", plc).ask(readHolding(1, 0, 1), regs(1))
+	l.open("2001:db8::5", "[2001:db8::10]:502").ask(readHolding(1, 0, 1), regs(1))
+	f := find(t, l.b.Findings(), "odd-port")
+	if f.Subject != "192.0.2.13:5020" || f.Count != 2 || len(f.Hosts) != 2 {
+		t.Fatalf("%+v", f)
+	}
+	s := l.b.Summary()
+	if !slices.Equal(s.Networks, []string{"192.0.2.0/24", "2001:db8::/64", "10.1.2.0/24"}) {
+		t.Fatalf("%v", s.Networks)
+	}
+	ds := l.b.Devices()
+	if len(ds) != 3 || ds[0].Server != "192.0.2.10:502" || ds[2].Server != "[2001:db8::10]:502" || !ds[0].Local {
+		t.Fatalf("%+v", ds)
+	}
+	d := l.b.Learn()
+	if !slices.Equal(d.Policy.Ports, []uint16{502, 5020}) {
+		t.Fatalf("%+v", d.Policy.Ports)
+	}
+	p, _ := policy.Load(strings.NewReader("modbus-ports 5020\n"), "x")
+	l2 := newLab(t, Options{Policy: p})
+	l2.open("192.0.2.5", "192.0.2.13:5020").ask(readHolding(1, 0, 1), regs(1))
+	if len(l2.b.Findings()) != 0 || len(l2.b.Learn().Policy.Ports) != 1 {
+		t.Fatal("5020 is a Modbus port here")
+	}
+}
+
+func TestLearnWriters(t *testing.T) {
+	l := newLab(t, Options{})
+	c := l.open("192.0.2.5", "192.0.2.12:5020")
+	for _, a := range []uint16{10, 12, 30, 31} {
+		c.ask(writeReg(2, a, 1), &modbus.Message{Addr: a, Values: []uint16{1}})
+	}
+	e := l.open("192.0.2.6", "192.0.2.12:5020")
+	e.ask(writeReg(2, 31, 2), &modbus.Message{Addr: 31, Values: []uint16{2}})
+	d := l.b.Learn()
+	var lines []string
+	for _, w := range d.Policy.Writers {
+		lines = append(lines, w.Text()+" "+w.Prefixes[len(w.Prefixes)-1].String())
+	}
+	want := []string{"192.0.2.12:5020/2 holding registers 10-12 192.0.2.5/32", "192.0.2.12:5020/2 holding registers 30 192.0.2.5/32", "192.0.2.12:5020/2 holding registers 31 192.0.2.6/32"}
+	if !slices.Equal(lines, want) {
+		t.Fatalf("%q", lines)
+	}
+	text := d.Text("plant.pcap")
+	if _, err := policy.Load(strings.NewReader(text), "draft"); err != nil {
+		t.Fatal(err, text)
+	}
+}
+
+func TestLimits(t *testing.T) {
+	l := newLab(t, Options{MaxConns: 1, MaxDevices: 1, MaxCells: 2, MaxEvents: 2, MaxFindings: 1, MaxSeconds: 1})
+	c := l.open("203.0.113.66", plc)
+	c.ask(readHolding(1, 0, 5), regs(1, 2, 3, 4, 5))
+	c.ask(readHolding(2, 0, 1), regs(1))
+	c.wait(time.Second).ask(writeReg(1, 9, 1), &modbus.Message{Addr: 9, Values: []uint16{1}})
+	c.ask(modbus.Message{Unit: 0, Func: modbus.WriteRegister, Addr: 1, Values: []uint16{0}}, nil)
+	l.open("192.0.2.6", plc)
+	s := l.b.Summary()
+	if s.Devices != 1 || s.Dropped != 4 || s.Requests != 4 {
+		t.Fatalf("%+v", s)
+	}
+	cd, _ := l.Connection("c1")
+	if len(cd.Transactions) != 2 || cd.Omitted != 2 {
+		t.Fatalf("%+v", cd)
+	}
+	d, _ := l.b.Device(plc + "/1")
+	if len(d.Cells) != 2 || len(l.b.Findings()) > 1 {
+		t.Fatalf("%+v", d.Cells)
+	}
+}
+
+func TestLongCapture(t *testing.T) {
+	l := newLab(t, Options{})
+	c := l.open("192.0.2.5", plc)
+	for range 3 {
+		c.ask(readHolding(1, 0, 1), regs(1)).wait(20 * time.Minute)
+	}
+	a := l.b.Activity()
+	if a.Step != 8 || len(a.Requests) > 600 || a.Requests[0] != 1 {
+		t.Fatalf("%v %d", a.Step, len(a.Requests))
+	}
+	m, _ := l.b.Master(netip.MustParseAddr("192.0.2.5"))
+	if len(m.Series.Counts) != len(a.Requests) {
+		t.Fatal(len(m.Series.Counts))
+	}
+}
+
+func TestManyWrites(t *testing.T) {
+	l := newLab(t, Options{})
+	c := l.open("192.0.2.5", plc)
+	for i := range maxWrites + maxChanges + 5 {
+		c.ask(writeReg(1, 1, uint16(i)), &modbus.Message{Addr: 1, Values: []uint16{uint16(i)}}) //nolint:gosec // small
+	}
+	vals := make([]uint16, 20)
+	c.ask(modbus.Message{Unit: 1, Func: modbus.WriteRegisters, Addr: 0, Values: vals}, &modbus.Message{Addr: 0, Qty: 20})
+	d, _ := l.b.Device(plc + "/1")
+	if len(d.History) != maxWrites || len(d.History[0].Values) != 16 || d.Cells[1].Changes != maxChanges {
+		t.Fatalf("%d %d", len(d.History), d.Cells[1].Changes)
+	}
+}
+
+func TestDemo(t *testing.T) {
+	b := New(Options{Policy: plantPolicy(t)})
+	for _, f := range demo.Frames() {
+		p, err := packet.Decode(pcap.LinkEthernet, f.Data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b.Add(p, demo.Start.Add(f.At))
+	}
+	if len(codes(b.Findings())) != len(Checks) {
+		t.Fatalf("%v", codes(b.Findings()))
+	}
+	for _, d := range b.Devices() {
+		if _, ok := b.Device(d.Key); !ok {
+			t.Fatal(d.Key)
+		}
+	}
+	for _, c := range b.Connections() {
+		if _, ok := b.Connection(c.ID); !ok {
+			t.Fatal(c.ID)
+		}
+	}
+}
+
 func TestHelpers(t *testing.T) {
 	if Rank(Bad) != 3 || Rank(Warn) != 2 || Rank(Info) != 1 || Rank("") != 0 {
 		t.Fatal("Rank")
