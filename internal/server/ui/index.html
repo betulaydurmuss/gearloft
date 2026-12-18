@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>gearloft</title>
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="styles.css">
+<script type="module" src="app.js"></script>
+</head>
+<body>
+<header class="bar">
+  <div class="bar-in">
+    <a class="brand" href="#/overview">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><rect class="g1" x="3" y="3" width="8" height="8" rx="1.5"/><rect class="g2" x="13" y="3" width="8" height="8" rx="1.5"/><rect class="g2" x="3" y="13" width="8" height="8" rx="1.5"/><rect class="g3" x="13" y="13" width="8" height="8" rx="1.5"/></svg>
+      <span>gearloft</span>
+    </a>
+    <span class="bar-note">Modbus TCP, read from captures</span>
+    <label class="pick">
+      <span class="conn" id="conn" title="connecting"></span>
+      <select id="capture-pick" aria-label="Capture"></select>
+    </label>
+  </div>
+</header>
+<nav class="tiles" aria-label="Pages">
+  <a href="#/overview" data-page="overview"><b id="t-overview">·</b><span>Overview</span></a>
+  <a href="#/devices" data-page="devices"><b id="t-devices">–</b><span>Devices</span></a>
+  <a href="#/masters" data-page="masters"><b id="t-masters">–</b><span>Masters</span></a>
+  <a href="#/connections" data-page="connections"><b id="t-connections">–</b><span>Connections</span></a>
+  <a href="#/findings" data-page="findings"><b id="t-findings">–</b><span>Findings</span></a>
+  <a href="#/policy" data-page="policy"><b>§</b><span>Policy</span></a>
+  <a href="#/captures" data-page="captures"><b id="t-captures">–</b><span>Captures</span></a>
+  <a href="#/about" data-page="about"><b>?</b><span>About</span></a>
+</nav>
+<main id="page" tabindex="-1"></main>
+<footer class="foot">Reads captures only. Sends nothing to any device.</footer>
+</body>
+</html>
